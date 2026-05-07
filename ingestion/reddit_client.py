@@ -16,6 +16,7 @@ from core.schemas import BrandMention
 logger = get_logger(__name__)
 
 Transport = Callable[[str, dict[str, str], float], bytes]
+MAX_POSTS = 80
 
 
 def _default_transport(url: str, headers: dict[str, str], timeout: float) -> bytes:
@@ -59,6 +60,7 @@ class RedditClient:
         if limit < 1:
             logger.warning("Reddit search skipped because limit is invalid: %s", limit)
             return []
+        limit = min(limit, MAX_POSTS)
 
         url = self._build_search_url(keyword, limit)
         headers = {"User-Agent": self.user_agent}

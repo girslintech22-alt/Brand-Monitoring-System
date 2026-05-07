@@ -5,10 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
+from agent.engine import run_agent
+from analysis.analyzer import analyze_mentions
 from core.logging import get_logger
-from core.schemas import BrandMention, Insight
+from core.schemas import AggregatedMetrics, AnomalySignal, BrandMention, CleanMention, Insight
 from ingestion.interfaces import MentionSourceClient
+from insights.generator import generate_insights
 from llm.client import LLMClient
+from processing.cleaner import clean_mentions
+from reporting.formatter import ReportBuilder
 
 logger = get_logger(__name__)
 
@@ -31,28 +36,28 @@ class OrchestratorResponse:
 class ProcessingStep(Protocol):
     """Future processing module boundary."""
 
-    def run(self, mentions: tuple[BrandMention, ...]) -> object:
+    def run(self, mentions: tuple[BrandMention, ...]) -> tuple[CleanMention, ...]:
         """Return processed mention data."""
 
 
 class AnalysisStep(Protocol):
     """Future analysis module boundary."""
 
-    def run(self, processed_mentions: object) -> object:
+    def run(self, processed_mentions: tuple[CleanMention, ...]) -> AggregatedMetrics:
         """Return analyzed metrics."""
 
 
 class AgentStep(Protocol):
     """Future agent module boundary."""
 
-    def run(self, analysis_result: object) -> object:
+    def run(self, analysis_result: AggregatedMetrics) -> AnomalySignal:
         """Return agent decision signals."""
 
 
 class InsightsStep(Protocol):
     """Future insights module boundary."""
 
-    def run(self, agent_result: object) -> tuple[Insight, ...]:
+    def run(self, agent_result: AnomalySignal) -> tuple[Insight, ...]:
         """Return human-readable insights."""
 
 
@@ -64,80 +69,34 @@ class ReportingStep(Protocol):
         *,
         query: str,
         mentions: tuple[BrandMention, ...],
+        processed_mentions: tuple[CleanMention, ...] | None = None,
         insights: tuple[Insight, ...],
         status: RunStatus,
         errors: tuple[str, ...],
+        metrics: AggregatedMetrics | None = None,
+        signal: AnomalySignal | None = None,
     ) -> dict[str, object]:
         """Return a report-ready dictionary."""
 
 
-class _PassThroughProcessing:
-    def run(self, mentions: tuple[BrandMention, ...]) -> tuple[BrandMention, ...]:
-        return mentions
+class _ProcessingAdapter:
+    def run(self, mentions: tuple[BrandMention, ...]) -> tuple[CleanMention, ...]:
+        return clean_mentions(list(mentions))
 
 
-class _PlaceholderAnalysis:
-    def run(self, processed_mentions: object) -> dict[str, object]:
-        mentions = processed_mentions if isinstance(processed_mentions, tuple) else ()
-        return {
-            "mention_count": len(mentions),
-            "analysis_status": "not_implemented",
-        }
+class _AnalysisAdapter:
+    def run(self, processed_mentions: tuple[CleanMention, ...]) -> AggregatedMetrics:
+        return analyze_mentions(processed_mentions)
 
 
-class _PlaceholderAgent:
-    def run(self, analysis_result: object) -> dict[str, object]:
-        return {
-            "agent_status": "not_implemented",
-            "analysis": analysis_result,
-            "actions_triggered": [],
-        }
+class _AgentAdapter:
+    def run(self, analysis_result: AggregatedMetrics) -> AnomalySignal:
+        return run_agent(analysis_result)
 
 
-class _PlaceholderInsights:
-    def run(self, agent_result: object) -> tuple[Insight, ...]:
-        return ()
-
-
-class _PlaceholderReporting:
-    def run(
-        self,
-        *,
-        query: str,
-        mentions: tuple[BrandMention, ...],
-        insights: tuple[Insight, ...],
-        status: RunStatus,
-        errors: tuple[str, ...],
-    ) -> dict[str, object]:
-        return {
-            "query": query,
-            "status": status,
-            "summary": {
-                "mention_count": len(mentions),
-                "insight_count": len(insights),
-                "message": self._message_for(status, len(mentions)),
-            },
-            "insights": [
-                {
-                    "what_happened": insight.what_happened,
-                    "why_it_happened": insight.why_it_happened,
-                    "recommendation": insight.recommendation,
-                    "severity": insight.severity,
-                }
-                for insight in insights
-            ],
-            "errors": list(errors),
-        }
-
-    @staticmethod
-    def _message_for(status: RunStatus, mention_count: int) -> str:
-        if status == "empty_query":
-            return "Enter a brand or keyword to run brand intelligence."
-        if status == "no_mentions":
-            return "No mentions were found for this query."
-        if status == "partial":
-            return "The run completed with recoverable pipeline issues."
-        return f"Found {mention_count} mention(s). Downstream intelligence modules are pending."
+class _InsightsAdapter:
+    def run(self, agent_result: AnomalySignal) -> tuple[Insight, ...]:
+        return generate_insights(agent_result)
 
 
 @dataclass
@@ -145,11 +104,11 @@ class BrandIntelligenceRunner:
     """Coordinate brand intelligence modules without owning their logic."""
 
     ingestion_client: MentionSourceClient
-    processing_step: ProcessingStep = field(default_factory=_PassThroughProcessing)
-    analysis_step: AnalysisStep = field(default_factory=_PlaceholderAnalysis)
-    agent_step: AgentStep = field(default_factory=_PlaceholderAgent)
-    insights_step: InsightsStep = field(default_factory=_PlaceholderInsights)
-    reporting_step: ReportingStep = field(default_factory=_PlaceholderReporting)
+    processing_step: ProcessingStep = field(default_factory=_ProcessingAdapter)
+    analysis_step: AnalysisStep = field(default_factory=_AnalysisAdapter)
+    agent_step: AgentStep = field(default_factory=_AgentAdapter)
+    insights_step: InsightsStep = field(default_factory=_InsightsAdapter)
+    reporting_step: ReportingStep = field(default_factory=ReportBuilder)
     llm_client: LLMClient | None = None
 
     def run_brand_query(
@@ -171,14 +130,32 @@ class BrandIntelligenceRunner:
             )
 
         errors: list[str] = []
-        mentions = tuple(self.ingestion_client.search(normalized_query, limit=limit))
-        status: RunStatus = "ok" if mentions else "no_mentions"
+        raw_mentions = tuple(self.ingestion_client.search(normalized_query, limit=limit))
+        status: RunStatus = "ok" if raw_mentions else "no_mentions"
+        metrics: AggregatedMetrics | None = None
+        agent_result: AnomalySignal | None = None
+        processed: tuple[CleanMention, ...] | None = None
+
+        if not raw_mentions:
+            return self._build_response(
+                query=normalized_query,
+                mentions=(),
+                insights=(),
+                status=status,
+                errors=tuple(errors),
+                metrics=None,
+                signal=None,
+                mention_count=0,
+                processed_mentions=(),
+            )
 
         try:
-            processed = self.processing_step.run(mentions)
-            analysis = self.analysis_step.run(processed)
-            agent_result = self.agent_step.run(analysis)
+            processed = self.processing_step.run(raw_mentions)
+            metrics = self.analysis_step.run(processed)
+            agent_result = self.agent_step.run(metrics)
             insights = self.insights_step.run(agent_result)
+            if raw_mentions and not insights:
+                insights = generate_insights(agent_result)
             if use_llm:
                 insights = self._enhance_insights(tuple(insights))
         except Exception as exc:
@@ -189,10 +166,14 @@ class BrandIntelligenceRunner:
 
         return self._build_response(
             query=normalized_query,
-            mentions=mentions,
+            mentions=self._trim_mentions(raw_mentions),
             insights=tuple(insights),
             status=status,
             errors=tuple(errors),
+            metrics=metrics,
+            signal=agent_result,
+            mention_count=len(raw_mentions),
+            processed_mentions=processed,
         )
 
     def _enhance_insights(self, insights: tuple[Insight, ...]) -> tuple[Insight, ...]:
@@ -229,20 +210,32 @@ class BrandIntelligenceRunner:
         insights: tuple[Insight, ...],
         status: RunStatus,
         errors: tuple[str, ...],
+        metrics: AggregatedMetrics | None = None,
+        signal: AnomalySignal | None = None,
+        mention_count: int | None = None,
+        processed_mentions: tuple[CleanMention, ...] | None = None,
     ) -> OrchestratorResponse:
         report = self.reporting_step.run(
             query=query,
             mentions=mentions,
+            processed_mentions=processed_mentions,
             insights=insights,
             status=status,
             errors=errors,
+            metrics=metrics,
+            signal=signal,
         )
+        final_mention_count = mention_count if mention_count is not None else len(mentions)
         return OrchestratorResponse(
             query=query,
             status=status,
-            mention_count=len(mentions),
+            mention_count=final_mention_count,
             mentions=mentions,
             insights=insights,
             report=report,
             errors=errors,
         )
+
+    @staticmethod
+    def _trim_mentions(mentions: tuple[BrandMention, ...]) -> tuple[BrandMention, ...]:
+        return tuple(sorted(mentions, key=lambda mention: mention.created_at, reverse=True)[:10])

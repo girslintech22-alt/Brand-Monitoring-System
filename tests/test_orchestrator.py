@@ -56,6 +56,16 @@ def _mention() -> BrandMention:
     )
 
 
+def _mention_with_id(index: int, text: str) -> BrandMention:
+    return BrandMention(
+        source="reddit",
+        external_id=f"id-{index}",
+        text=text,
+        created_at=NOW.replace(minute=index % 60),
+        metadata={"subreddit": "acme"},
+    )
+
+
 def test_runner_calls_pipeline_in_order_and_returns_report_ready_response() -> None:
     mention = _mention()
     ingestion = StubIngestionClient([mention])
@@ -92,7 +102,7 @@ def test_runner_calls_pipeline_in_order_and_returns_report_ready_response() -> N
     assert response.mention_count == 1
     assert response.mentions == (mention,)
     assert response.insights == (insight,)
-    assert response.report["summary"]["mention_count"] == 1
+    assert response.report["mention_count"] == 1
     assert response.report["insights"][0]["recommendation"] == insight.recommendation
 
 
@@ -106,7 +116,7 @@ def test_runner_empty_query_does_not_call_ingestion() -> None:
     assert response.status == "empty_query"
     assert response.mention_count == 0
     assert response.mentions == ()
-    assert response.report["summary"]["message"] == "Enter a brand or keyword to run brand intelligence."
+    assert response.report["summary"] == "Enter a brand or keyword to run brand intelligence."
 
 
 def test_runner_no_mentions_returns_no_mentions_status() -> None:
@@ -117,7 +127,8 @@ def test_runner_no_mentions_returns_no_mentions_status() -> None:
 
     assert response.status == "no_mentions"
     assert response.mention_count == 0
-    assert response.report["summary"]["message"] == "No mentions were found for this query."
+    assert response.insights == ()
+    assert response.report["summary"] == "No recent brand mentions were found for this query."
 
 
 def test_runner_returns_partial_response_when_future_step_fails() -> None:
@@ -136,3 +147,24 @@ def test_runner_returns_partial_response_when_future_step_fails() -> None:
     assert response.insights == ()
     assert response.errors == ("analysis unavailable",)
     assert response.report["errors"] == ["analysis unavailable"]
+    assert response.report["summary"] == (
+        "The analysis completed with limited results because part of the pipeline failed."
+    )
+
+
+def test_runner_limits_mentions_and_generates_meaningful_defaults() -> None:
+    mentions = [
+        _mention_with_id(index, f"Acme outage checkout slow {index}")
+        for index in range(12)
+    ]
+    ingestion = StubIngestionClient(mentions)
+    runner = BrandIntelligenceRunner(ingestion_client=ingestion)
+
+    response = runner.run_brand_query("acme", use_llm=False)
+
+    assert response.status == "ok"
+    assert response.mention_count == 12
+    assert len(response.mentions) == 10
+    assert len(response.insights) >= 1
+    assert isinstance(response.report["summary"], str)
+    assert response.report["top_negative_keywords"]

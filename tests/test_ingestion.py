@@ -6,6 +6,7 @@ from urllib.error import URLError
 
 from core.schemas import BrandMention
 from ingestion.reddit_client import RedditClient
+from ingestion.youtube_client import MAX_COMMENTS_PER_VIDEO, MAX_VIDEOS, YouTubeClient
 
 
 def _transport_for(payload: object):
@@ -108,3 +109,111 @@ def test_reddit_client_malformed_post_is_skipped() -> None:
     mentions = client.search("acme")
 
     assert [mention.external_id for mention in mentions] == ["valid"]
+
+
+def test_reddit_client_caps_limit_to_eighty_posts() -> None:
+    def transport(url: str, headers: dict[str, str], timeout: float) -> bytes:
+        assert "limit=80" in url
+        return json.dumps({"data": {"children": []}}).encode("utf-8")
+
+    client = RedditClient(transport=transport)
+
+    assert client.search("acme", limit=500) == []
+
+
+def test_youtube_client_limits_videos_and_comments() -> None:
+    payload = {
+        "videos": [
+            {
+                "id": f"video-{index}",
+                "title": f"Acme review {index}",
+                "description": "Useful breakdown",
+                "published_at": "2026-05-07T10:00:00Z",
+                "channel": "Channel",
+                "like_count": index,
+                "comment_count": 20,
+                "comments": [
+                    {
+                        "id": f"comment-{index}-{comment_index}",
+                        "text": f"Acme comment {comment_index}",
+                        "published_at": "2026-05-07T10:00:00Z",
+                        "author": "Viewer",
+                        "like_count": comment_index,
+                    }
+                    for comment_index in range(12)
+                ],
+            }
+            for index in range(12)
+        ]
+    }
+
+    def transport(resource: str, headers: dict[str, str], timeout: float) -> bytes:
+        if resource.startswith("search:"):
+            return json.dumps(payload).encode("utf-8")
+        raise AssertionError("unexpected comment fetch when inline comments exist")
+
+    client = YouTubeClient(transport=transport)
+
+    mentions = client.search("acme", video_limit=20, comments_per_video=20)
+
+    assert len(mentions) == MAX_VIDEOS * (1 + MAX_COMMENTS_PER_VIDEO)
+    assert mentions[0].source == "youtube"
+    assert mentions[0].metadata["content_type"] == "video"
+
+
+def test_youtube_client_returns_empty_list_for_malformed_payload() -> None:
+    client = YouTubeClient(
+        transport=lambda resource, headers, timeout: json.dumps({"unexpected": []}).encode("utf-8")
+    )
+
+    assert client.search("acme") == []
+
+
+def test_youtube_client_fetches_comments_per_video_when_not_embedded() -> None:
+    search_payload = {
+        "videos": [
+            {
+                "id": "video-1",
+                "title": "Acme Pegasus Review",
+                "description": "Tester review",
+                "published_at": "2026-05-07T10:00:00Z",
+                "channel": "Channel",
+                "like_count": 12,
+                "comment_count": 2,
+            }
+        ]
+    }
+    comment_payload = {
+        "comments": [
+            {
+                "id": "comment-1",
+                "text": "fit feels tight but quality seems good",
+                "published_at": "2026-05-07T11:00:00Z",
+                "author": "Viewer",
+                "like_count": 5,
+            },
+            {
+                "id": "comment-2",
+                "text": "worth buying for daily running",
+                "published_at": "2026-05-07T12:00:00Z",
+                "author": "Viewer Two",
+                "like_count": 3,
+            },
+        ]
+    }
+
+    def transport(resource: str, headers: dict[str, str], timeout: float) -> bytes:
+        if resource == "search:acme":
+            return json.dumps(search_payload).encode("utf-8")
+        if resource == "comments:video-1":
+            assert headers["X-Comment-Limit"] == "8"
+            return json.dumps(comment_payload).encode("utf-8")
+        raise AssertionError(f"unexpected resource {resource}")
+
+    client = YouTubeClient(transport=transport)
+
+    mentions = client.search("acme")
+
+    assert len(mentions) == 3
+    assert mentions[1].metadata["content_type"] == "comment"
+    assert mentions[1].metadata["video_title"] == "Acme Pegasus Review"
